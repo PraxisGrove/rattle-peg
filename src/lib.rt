@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-peg`: Pure-Rattle Packrat Parsing Expression Grammar (`PEG`) Engine.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Full Ford (2004) PEG operators: `Lit`, `Range`, `Any`, `Seq`, `Choice`, `ZeroOrMore`,
+//!   `OneOrMore`, `Opt`, `And` (positive lookahead), `Not` (negative lookahead), `Ref`
+//! - Packrat memoization table (`(rule_id, pos) -> Option<ParseNode>`) guaranteeing $O(N \cdot |G|)$
+//!   linear-time parsing with zero catastrophic exponential backtracking.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+/// Parsing Expression Grammar AST rule node.
+#[derive(Clone, Debug)]
+pub enum Rule {
+    Lit(String),
+    Range(u8, u8),
+    Any,
+    Ref(String),
+    Seq(Vec<Rule>),
+    Choice(Vec<Rule>),
+    ZeroOrMore(Box<Rule>),
+    OneOrMore(Box<Rule>),
+    Opt(Box<Rule>),
+    And(Box<Rule>),
+    Not(Box<Rule>),
+}
+
+/// Captured parse tree node with byte range `[start, end)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseNode {
+    pub rule: String,
+    pub start: usize,
+    pub end: usize,
+    pub children: Vec<ParseNode>,
+}
+
+impl ParseNode {
+    pub fn slice<'a>(&self, src: &'a str) -> &'a str {
+        &src[self.start..self.end]
+    }
+}
+
+/// Memoized Packrat PEG grammar.
+#[derive(Clone, Debug, Default)]
+pub struct Grammar {
+    rules: BTreeMap<String, Rule>,
+}
+
+impl Grammar {
+    pub fn new() -> Grammar {
+        Grammar {
+            rules: BTreeMap::new(),
+        }
+    }
+
+    pub fn define(&mut self, name: &str, rule: Rule) {
+        self.rules.insert(String::from(name), rule);
+    }
+
+    /// Parses `input` starting at `start_rule`, returning the full `ParseNode` if matched completely.
+    pub fn parse_full(&self, start_rule: &str, input: &str) -> Option<ParseNode> {
+        let mut memo: BTreeMap<(String, usize), Option<(usize, ParseNode)>> = BTreeMap::new();
+        let (end, node) = self.eval_ref(start_rule, input.as_bytes(), 0, &mut memo)?;
+        if end == input.len() {
+            Some(node)
+        } else {
+            None
+        }
+    }
+
+    /// Parses a prefix of `input` starting at `start_rule`.
+    pub fn parse_prefix(&self, start_rule: &str, input: &str) -> Option<ParseNode> {
+        let mut memo: BTreeMap<(String, usize), Option<(usize, ParseNode)>> = BTreeMap::new();
+        self.eval_ref(start_rule, input.as_bytes(), 0, &mut memo)
+            .map(|(_, n)| n)
+    }
+
+    fn eval_ref(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        pos: usize,
+        memo: &mut BTreeMap<(String, usize), Option<(usize, ParseNode)>>,
+    ) -> Option<(usize, ParseNode)> {
+        let key = (String::from(name), pos);
+        if let Some(cached) = memo.get(&key) {
+            return cached.clone();
+        }
+        let rule = self.rules.get(name)?;
+        let res = self.eval_rule(rule, bytes, pos, memo).map(|(end, ch)| {
+            (
+                end,
+                ParseNode {
+                    rule: String::from(name),
+                    start: pos,
+                    end,
+                    children: ch,
+                },
+            )
+        });
+        memo.insert(key, res.clone());
+        res
+    }
+
+    fn eval_rule(
+        &self,
+        rule: &Rule,
+        bytes: &[u8],
+        pos: usize,
+        memo: &mut BTreeMap<(String, usize), Option<(usize, ParseNode)>>,
+    ) -> Option<(usize, Vec<ParseNode>)> {
+        match rule {
+            Rule::Lit(lit) => {
+                let lb = lit.as_bytes();
+                if pos + lb.len() <= bytes.len() && &bytes[pos..pos + lb.len()] == lb {
+                    Some((pos + lb.len(), Vec::new()))
+                } else {
+                    None
+                }
+            }
+            Rule::Range(lo, hi) => {
+                if pos < bytes.len() && bytes[pos] >= *lo && bytes[pos] <= *hi {
+                    Some((pos + 1, Vec::new()))
+                } else {
+                    None
+                }
+            }
+            Rule::Any => {
+                if pos < bytes.len() {
+                    Some((pos + 1, Vec::new()))
+                } else {
+                    None
+                }
+            }
+            Rule::Ref(name) => {
+                let (end, node) = self.eval_ref(name, bytes, pos, memo)?;
+                Some((end, vec![node]))
+            }
+            Rule::Seq(parts) => {
+                let mut cur = pos;
+                let mut kids = Vec::new();
+                for p in parts {
+                    let (next, mut c) = self.eval_rule(p, bytes, cur, memo)?;
+                    cur = next;
+                    kids.append(&mut c);
+                }
+                Some((cur, kids))
+            }
+            Rule::Choice(alts) => {
+                for a in alts {
+                    if let Some(res) = self.eval_rule(a, bytes, pos, memo) {
+                        return Some(res);
+                    }
+                }
+                None
+            }
+            Rule::ZeroOrMore(inner) => {
+                let mut cur = pos;
+                let mut kids = Vec::new();
+                while let Some((next, mut c)) = self.eval_rule(inner, bytes, cur, memo) {
+                    if next == cur {
+                        break; // guard against zero-width infinite loop
+                    }
+                    cur = next;
+                    kids.append(&mut c);
+                }
+                Some((cur, kids))
+            }
+            Rule::OneOrMore(inner) => {
+                let (mut cur, mut kids) = self.eval_rule(inner, bytes, pos, memo)?;
+                while let Some((next, mut c)) = self.eval_rule(inner, bytes, cur, memo) {
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                    kids.append(&mut c);
+                }
+                Some((cur, kids))
+            }
+            Rule::Opt(inner) => match self.eval_rule(inner, bytes, pos, memo) {
+                Some(res) => Some(res),
+                None => Some((pos, Vec::new())),
+            },
+            Rule::And(inner) => {
+                self.eval_rule(inner, bytes, pos, memo)?;
+                Some((pos, Vec::new()))
+            }
+            Rule::Not(inner) => {
+                if self.eval_rule(inner, bytes, pos, memo).is_some() {
+                    None
+                } else {
+                    Some((pos, Vec::new()))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packrat_peg_kv_grammar_lookahead_and_parse_tree() {
+        let mut g = Grammar::new();
+        g.define("ident", Rule::OneOrMore(Box::new(Rule::Range(b'a', b'z'))));
+        g.define("number", Rule::OneOrMore(Box::new(Rule::Range(b'0', b'9'))));
+        // Negative lookahead ensures `ident` isn't followed by `:` when parsing plain value
+        g.define(
+            "pair",
+            Rule::Seq(vec![
+                Rule::Ref(String::from("ident")),
+                Rule::Lit(String::from("=")),
+                Rule::Choice(vec![
+                    Rule::Ref(String::from("number")),
+                    Rule::Seq(vec![
+                        Rule::Not(Box::new(Rule::Lit(String::from("reserved")))),
+                        Rule::Ref(String::from("ident")),
+                    ]),
+                ]),
+            ]),
+        );
+        g.define(
+            "list",
+            Rule::Seq(vec![
+                Rule::Ref(String::from("pair")),
+                Rule::ZeroOrMore(Box::new(Rule::Seq(vec![
+                    Rule::Lit(String::from(",")),
+                    Rule::Ref(String::from("pair")),
+                ]))),
+            ]),
+        );
+
+        let src = "fee=15,mode=spot,tier=vip";
+        let tree = g.parse_full("list", src).unwrap();
+        assert_eq!(tree.slice(src), src);
+        assert_eq!(tree.children.len(), 3);
+        assert_eq!(tree.children[0].children[0].slice(src), "fee");
+        assert_eq!(tree.children[0].children[1].slice(src), "15");
+        assert_eq!(tree.children[1].children[1].slice(src), "spot");
+
+        // Negative lookahead rejects `reserved`
+        assert!(g.parse_full("list", "mode=reserved").is_none());
+    }
+}

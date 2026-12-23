@@ -1,0 +1,6 @@
+{
+  "name": "rattle_peg_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
