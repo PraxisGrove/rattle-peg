@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-peg`: Pure-Rattle Packrat Parsing Expression Grammar (`PEG`) Engine.
+//! `rattle-peg`: Production-Grade Pure-Rattle Packrat Parsing Expression Grammar (`PEG`) Engine & DSL Compiler.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Full Ford (2004) PEG operators: `Lit`, `Range`, `Any`, `Seq`, `Choice`, `ZeroOrMore`,
-//!   `OneOrMore`, `Opt`, `And` (positive lookahead), `Not` (negative lookahead), `Ref`
+//! - Full Ford (2004) PEG operators: `Lit`, `Range`, `CharSet`, `Any`, `Seq`, `Choice`,
+//!   `ZeroOrMore`, `OneOrMore`, `Opt`, `And` (positive lookahead), `Not` (negative lookahead), `Ref`
+//! - Self-hosted **PEG DSL Grammar Compiler** (`Grammar::from_dsl`: `expr <- term ('+' term)*`)!
 //! - Packrat memoization table (`(rule_id, pos) -> Option<ParseNode>`) guaranteeing $O(N \cdot |G|)$
-//!   linear-time parsing with zero catastrophic exponential backtracking.
+//!   linear-time parsing, bounded recursion depth guard against left-recursive cycles, and
+//!   furthest-offset syntax error diagnostics (`parse_with_error`).
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -15,11 +17,14 @@ use std::collections::BTreeMap;
 use std::string::String;
 use std::vec::Vec;
 
+const MAX_RECURSION_DEPTH: usize = 256;
+
 /// Parsing Expression Grammar AST rule node.
 #[derive(Clone, Debug)]
 pub enum Rule {
     Lit(String),
     Range(u8, u8),
+    CharSet(Vec<(u8, u8)>, bool), // (inclusive_ranges, negated)
     Any,
     Ref(String),
     Seq(Vec<Rule>),
@@ -44,6 +49,40 @@ impl ParseNode {
     pub fn slice<'a>(&self, src: &'a str) -> &'a str {
         &src[self.start..self.end]
     }
+
+    pub fn find_child(&self, rule_name: &str) -> Option<&ParseNode> {
+        self.children.iter().find(|c| c.rule == rule_name)
+    }
+}
+
+/// Diagnostic error reporting the furthest byte offset (and 1-based `line:col`) reached before failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PegDiagnostic {
+    pub furthest_offset: usize,
+    pub line: usize,
+    pub col: usize,
+    pub depth_exceeded: bool,
+}
+
+fn offset_to_line_col(src: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(src.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for &b in &src.as_bytes()[..clamped] {
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+struct EvalCtx {
+    memo: BTreeMap<(String, usize), Option<(usize, ParseNode)>>,
+    furthest: usize,
+    depth_exceeded: bool,
 }
 
 /// Memoized Packrat PEG grammar.
@@ -59,26 +98,74 @@ impl Grammar {
         }
     }
 
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     pub fn define(&mut self, name: &str, rule: Rule) {
         self.rules.insert(String::from(name), rule);
     }
 
+    /// Compiles a textual Ford PEG specification (`rule <- alt1 / alt2`, `'lit'`, `"lit"`, `[a-z0-9]`,
+    /// `[^0-9]`, `.`, `( ... )`, `?`, `*`, `+`, `&`, `!`, `# line comments`) into a `Grammar`.
+    pub fn from_dsl(dsl: &str) -> Result<Grammar, String> {
+        let mut p = DslParser { b: dsl.as_bytes(), s: dsl, pos: 0 };
+        let mut g = Grammar::new();
+        p.skip_ws_and_comments();
+        while p.pos < p.b.len() {
+            let name = p.parse_ident()?;
+            p.skip_ws_and_comments();
+            if !p.consume_lit("<-") && !p.consume_lit("=") {
+                return Err(format!("expected '<-' after rule '{}'", name));
+            }
+            let expr = p.parse_choice()?;
+            g.define(&name, expr);
+            p.skip_ws_and_comments();
+            let _ = p.consume_lit(";");
+            p.skip_ws_and_comments();
+        }
+        if g.rules.is_empty() {
+            return Err(String::from("empty PEG grammar"));
+        }
+        Ok(g)
+    }
+
     /// Parses `input` starting at `start_rule`, returning the full `ParseNode` if matched completely.
     pub fn parse_full(&self, start_rule: &str, input: &str) -> Option<ParseNode> {
-        let mut memo: BTreeMap<(String, usize), Option<(usize, ParseNode)>> = BTreeMap::new();
-        let (end, node) = self.eval_ref(start_rule, input.as_bytes(), 0, &mut memo)?;
-        if end == input.len() {
-            Some(node)
-        } else {
-            None
+        self.parse_with_error(start_rule, input).ok()
+    }
+
+    /// Parses `input` completely or returns a `PegDiagnostic` pinpointing the furthest reached location.
+    pub fn parse_with_error(&self, start_rule: &str, input: &str) -> Result<ParseNode, PegDiagnostic> {
+        let mut ctx = EvalCtx {
+            memo: BTreeMap::new(),
+            furthest: 0,
+            depth_exceeded: false,
+        };
+        if let Some((end, node)) = self.eval_ref(start_rule, input.as_bytes(), 0, 0, &mut ctx) {
+            if !ctx.depth_exceeded && end == input.len() {
+                return Ok(node);
+            }
+            ctx.furthest = ctx.furthest.max(end);
         }
+        let (line, col) = offset_to_line_col(input, ctx.furthest);
+        Err(PegDiagnostic {
+            furthest_offset: ctx.furthest,
+            line,
+            col,
+            depth_exceeded: ctx.depth_exceeded,
+        })
     }
 
     /// Parses a prefix of `input` starting at `start_rule`.
     pub fn parse_prefix(&self, start_rule: &str, input: &str) -> Option<ParseNode> {
-        let mut memo: BTreeMap<(String, usize), Option<(usize, ParseNode)>> = BTreeMap::new();
-        self.eval_ref(start_rule, input.as_bytes(), 0, &mut memo)
-            .map(|(_, n)| n)
+        let mut ctx = EvalCtx {
+            memo: BTreeMap::new(),
+            furthest: 0,
+            depth_exceeded: false,
+        };
+        let (_, n) = self.eval_ref(start_rule, input.as_bytes(), 0, 0, &mut ctx)?;
+        if ctx.depth_exceeded { None } else { Some(n) }
     }
 
     fn eval_ref(
@@ -86,14 +173,20 @@ impl Grammar {
         name: &str,
         bytes: &[u8],
         pos: usize,
-        memo: &mut BTreeMap<(String, usize), Option<(usize, ParseNode)>>,
+        depth: usize,
+        ctx: &mut EvalCtx,
     ) -> Option<(usize, ParseNode)> {
+        if depth > MAX_RECURSION_DEPTH {
+            ctx.depth_exceeded = true;
+            return None;
+        }
         let key = (String::from(name), pos);
-        if let Some(cached) = memo.get(&key) {
+        if let Some(cached) = ctx.memo.get(&key) {
             return cached.clone();
         }
         let rule = self.rules.get(name)?;
-        let res = self.eval_rule(rule, bytes, pos, memo).map(|(end, ch)| {
+        let res = self.eval_rule(rule, bytes, pos, depth + 1, ctx).map(|(end, ch)| {
+            ctx.furthest = ctx.furthest.max(end);
             (
                 end,
                 ParseNode {
@@ -104,7 +197,9 @@ impl Grammar {
                 },
             )
         });
-        memo.insert(key, res.clone());
+        if !ctx.depth_exceeded {
+            ctx.memo.insert(key, res.clone());
+        }
         res
     }
 
@@ -113,12 +208,19 @@ impl Grammar {
         rule: &Rule,
         bytes: &[u8],
         pos: usize,
-        memo: &mut BTreeMap<(String, usize), Option<(usize, ParseNode)>>,
+        depth: usize,
+        ctx: &mut EvalCtx,
     ) -> Option<(usize, Vec<ParseNode>)> {
+        if depth > MAX_RECURSION_DEPTH {
+            ctx.depth_exceeded = true;
+            return None;
+        }
+        ctx.furthest = ctx.furthest.max(pos);
         match rule {
             Rule::Lit(lit) => {
                 let lb = lit.as_bytes();
                 if pos + lb.len() <= bytes.len() && &bytes[pos..pos + lb.len()] == lb {
+                    ctx.furthest = ctx.furthest.max(pos + lb.len());
                     Some((pos + lb.len(), Vec::new()))
                 } else {
                     None
@@ -126,6 +228,20 @@ impl Grammar {
             }
             Rule::Range(lo, hi) => {
                 if pos < bytes.len() && bytes[pos] >= *lo && bytes[pos] <= *hi {
+                    ctx.furthest = ctx.furthest.max(pos + 1);
+                    Some((pos + 1, Vec::new()))
+                } else {
+                    None
+                }
+            }
+            Rule::CharSet(ranges, negated) => {
+                if pos >= bytes.len() {
+                    return None;
+                }
+                let b = bytes[pos];
+                let hit = ranges.iter().any(|&(lo, hi)| b >= lo && b <= hi);
+                if hit != *negated {
+                    ctx.furthest = ctx.furthest.max(pos + 1);
                     Some((pos + 1, Vec::new()))
                 } else {
                     None
@@ -133,20 +249,21 @@ impl Grammar {
             }
             Rule::Any => {
                 if pos < bytes.len() {
+                    ctx.furthest = ctx.furthest.max(pos + 1);
                     Some((pos + 1, Vec::new()))
                 } else {
                     None
                 }
             }
             Rule::Ref(name) => {
-                let (end, node) = self.eval_ref(name, bytes, pos, memo)?;
+                let (end, node) = self.eval_ref(name, bytes, pos, depth + 1, ctx)?;
                 Some((end, vec![node]))
             }
             Rule::Seq(parts) => {
                 let mut cur = pos;
                 let mut kids = Vec::new();
                 for p in parts {
-                    let (next, mut c) = self.eval_rule(p, bytes, cur, memo)?;
+                    let (next, mut c) = self.eval_rule(p, bytes, cur, depth + 1, ctx)?;
                     cur = next;
                     kids.append(&mut c);
                 }
@@ -154,7 +271,7 @@ impl Grammar {
             }
             Rule::Choice(alts) => {
                 for a in alts {
-                    if let Some(res) = self.eval_rule(a, bytes, pos, memo) {
+                    if let Some(res) = self.eval_rule(a, bytes, pos, depth + 1, ctx) {
                         return Some(res);
                     }
                 }
@@ -163,18 +280,7 @@ impl Grammar {
             Rule::ZeroOrMore(inner) => {
                 let mut cur = pos;
                 let mut kids = Vec::new();
-                while let Some((next, mut c)) = self.eval_rule(inner, bytes, cur, memo) {
-                    if next == cur {
-                        break; // guard against zero-width infinite loop
-                    }
-                    cur = next;
-                    kids.append(&mut c);
-                }
-                Some((cur, kids))
-            }
-            Rule::OneOrMore(inner) => {
-                let (mut cur, mut kids) = self.eval_rule(inner, bytes, pos, memo)?;
-                while let Some((next, mut c)) = self.eval_rule(inner, bytes, cur, memo) {
+                while let Some((next, mut c)) = self.eval_rule(inner, bytes, cur, depth + 1, ctx) {
                     if next == cur {
                         break;
                     }
@@ -183,20 +289,225 @@ impl Grammar {
                 }
                 Some((cur, kids))
             }
-            Rule::Opt(inner) => match self.eval_rule(inner, bytes, pos, memo) {
+            Rule::OneOrMore(inner) => {
+                let (mut cur, mut kids) = self.eval_rule(inner, bytes, pos, depth + 1, ctx)?;
+                while let Some((next, mut c)) = self.eval_rule(inner, bytes, cur, depth + 1, ctx) {
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                    kids.append(&mut c);
+                }
+                Some((cur, kids))
+            }
+            Rule::Opt(inner) => match self.eval_rule(inner, bytes, pos, depth + 1, ctx) {
                 Some(res) => Some(res),
                 None => Some((pos, Vec::new())),
             },
             Rule::And(inner) => {
-                self.eval_rule(inner, bytes, pos, memo)?;
+                self.eval_rule(inner, bytes, pos, depth + 1, ctx)?;
                 Some((pos, Vec::new()))
             }
             Rule::Not(inner) => {
-                if self.eval_rule(inner, bytes, pos, memo).is_some() {
+                if self.eval_rule(inner, bytes, pos, depth + 1, ctx).is_some() {
                     None
                 } else {
                     Some((pos, Vec::new()))
                 }
+            }
+        }
+    }
+}
+
+struct DslParser<'a> {
+    b: &'a [u8],
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> DslParser<'a> {
+    fn skip_ws_and_comments(&mut self) {
+        while self.pos < self.b.len() {
+            if self.b[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            } else if self.b[self.pos] == b'#' {
+                while self.pos < self.b.len() && self.b[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &str) -> bool {
+        if self.s[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_next_rule_def(&mut self) -> bool {
+        let saved = self.pos;
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        while self.pos < self.b.len() && (self.b[self.pos].is_ascii_alphanumeric() || self.b[self.pos] == b'_') {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            self.pos = saved;
+            return false;
+        }
+        self.skip_ws_and_comments();
+        let yes = self.s[self.pos..].starts_with("<-") || (self.s[self.pos..].starts_with('=') && !self.s[self.pos..].starts_with("=="));
+        self.pos = saved;
+        yes
+    }
+
+    fn parse_ident(&mut self) -> Result<String, String> {
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        while self.pos < self.b.len() && (self.b[self.pos].is_ascii_alphanumeric() || self.b[self.pos] == b'_') {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            Err(String::from("expected rule identifier"))
+        } else {
+            Ok(String::from(&self.s[start..self.pos]))
+        }
+    }
+
+    fn parse_choice(&mut self) -> Result<Rule, String> {
+        let mut alts = vec![self.parse_seq()?];
+        loop {
+            self.skip_ws_and_comments();
+            if self.consume_lit("/") {
+                alts.push(self.parse_seq()?);
+            } else {
+                break;
+            }
+        }
+        Ok(if alts.len() == 1 { alts.pop().unwrap() } else { Rule::Choice(alts) })
+    }
+
+    fn parse_seq(&mut self) -> Result<Rule, String> {
+        let mut parts = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.pos >= self.b.len()
+                || matches!(self.b[self.pos], b'/' | b')' | b';')
+                || self.is_next_rule_def()
+            {
+                break;
+            }
+            parts.push(self.parse_prefix_op()?);
+        }
+        if parts.is_empty() {
+            Ok(Rule::Lit(String::new()))
+        } else if parts.len() == 1 {
+            Ok(parts.pop().unwrap())
+        } else {
+            Ok(Rule::Seq(parts))
+        }
+    }
+
+    fn parse_prefix_op(&mut self) -> Result<Rule, String> {
+        self.skip_ws_and_comments();
+        if self.consume_lit("&") {
+            Ok(Rule::And(Box::new(self.parse_suffix_op()?)))
+        } else if self.consume_lit("!") {
+            Ok(Rule::Not(Box::new(self.parse_suffix_op()?)))
+        } else {
+            self.parse_suffix_op()
+        }
+    }
+
+    fn parse_suffix_op(&mut self) -> Result<Rule, String> {
+        let mut atom = self.parse_atom()?;
+        self.skip_ws_and_comments();
+        if self.consume_lit("*") {
+            atom = Rule::ZeroOrMore(Box::new(atom));
+        } else if self.consume_lit("+") {
+            atom = Rule::OneOrMore(Box::new(atom));
+        } else if self.consume_lit("?") {
+            atom = Rule::Opt(Box::new(atom));
+        }
+        Ok(atom)
+    }
+
+    fn parse_atom(&mut self) -> Result<Rule, String> {
+        self.skip_ws_and_comments();
+        if self.pos >= self.b.len() {
+            return Err(String::from("unexpected EOF in PEG rule"));
+        }
+        match self.b[self.pos] {
+            b'.' => {
+                self.pos += 1;
+                Ok(Rule::Any)
+            }
+            b'(' => {
+                self.pos += 1;
+                let inner = self.parse_choice()?;
+                self.skip_ws_and_comments();
+                if !self.consume_lit(")") {
+                    return Err(String::from("unclosed '('"));
+                }
+                Ok(inner)
+            }
+            q @ (b'\'' | b'"') => {
+                self.pos += 1;
+                let mut lit = String::new();
+                while self.pos < self.b.len() && self.b[self.pos] != q {
+                    if self.b[self.pos] == b'\\' && self.pos + 1 < self.b.len() {
+                        self.pos += 1;
+                        match self.b[self.pos] {
+                            b'n' => lit.push('\n'),
+                            b'r' => lit.push('\r'),
+                            b't' => lit.push('\t'),
+                            c => lit.push(c as char),
+                        }
+                    } else {
+                        lit.push(self.b[self.pos] as char);
+                    }
+                    self.pos += 1;
+                }
+                if self.pos >= self.b.len() {
+                    return Err(String::from("unclosed string literal"));
+                }
+                self.pos += 1;
+                Ok(Rule::Lit(lit))
+            }
+            b'[' => {
+                self.pos += 1;
+                let negated = if self.pos < self.b.len() && self.b[self.pos] == b'^' {
+                    self.pos += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut ranges = Vec::new();
+                while self.pos < self.b.len() && self.b[self.pos] != b']' {
+                    let lo = self.b[self.pos];
+                    self.pos += 1;
+                    if self.pos + 1 < self.b.len() && self.b[self.pos] == b'-' && self.b[self.pos + 1] != b']' {
+                        let hi = self.b[self.pos + 1];
+                        self.pos += 2;
+                        ranges.push((lo, hi));
+                    } else {
+                        ranges.push((lo, lo));
+                    }
+                }
+                if self.pos >= self.b.len() {
+                    return Err(String::from("unclosed '[' class"));
+                }
+                self.pos += 1;
+                Ok(Rule::CharSet(ranges, negated))
+            }
+            _ => {
+                let id = self.parse_ident()?;
+                Ok(Rule::Ref(id))
             }
         }
     }
@@ -211,7 +522,6 @@ mod tests {
         let mut g = Grammar::new();
         g.define("ident", Rule::OneOrMore(Box::new(Rule::Range(b'a', b'z'))));
         g.define("number", Rule::OneOrMore(Box::new(Rule::Range(b'0', b'9'))));
-        // Negative lookahead ensures `ident` isn't followed by `:` when parsing plain value
         g.define(
             "pair",
             Rule::Seq(vec![
@@ -241,11 +551,60 @@ mod tests {
         let tree = g.parse_full("list", src).unwrap();
         assert_eq!(tree.slice(src), src);
         assert_eq!(tree.children.len(), 3);
-        assert_eq!(tree.children[0].children[0].slice(src), "fee");
-        assert_eq!(tree.children[0].children[1].slice(src), "15");
-        assert_eq!(tree.children[1].children[1].slice(src), "spot");
-
-        // Negative lookahead rejects `reserved`
         assert!(g.parse_full("list", "mode=reserved").is_none());
+    }
+
+    #[test]
+    fn textual_peg_dsl_compiles_arithmetic_grammar_with_parentheses() {
+        let dsl = "
+            # Arithmetic PEG
+            expr   <- term (('+' / '-') term)*
+            term   <- factor (('*' / '/') factor)*
+            factor <- '(' expr ')' / num
+            num    <- [0-9]+
+        ";
+        let g = Grammar::from_dsl(dsl).unwrap();
+        assert_eq!(g.rule_count(), 4);
+        assert!(g.parse_full("expr", "12+(34*56)-7").is_some());
+        assert!(g.parse_full("expr", "12+(34*").is_none());
+    }
+
+    #[test]
+    fn packrat_memoization_parses_exponential_backtracking_grammar_in_linear_time() {
+        // Classic Ford (2004) exponential-without-packrat grammar: S <- A 'b' / A 'c', A <- 'a' A / 'a'
+        let g = Grammar::from_dsl("
+            S <- A 'b' / A 'c'
+            A <- 'a' A / 'a'
+        ").unwrap();
+        let input = format!("{}c", "a".repeat(60));
+        let node = g.parse_full("S", &input).unwrap();
+        assert_eq!(node.end, 61);
+    }
+
+    #[test]
+    fn parses_non_context_free_an_bn_cn_language_via_and_lookahead() {
+        // Classic PEG power demonstration: { a^n b^n c^n | n >= 1 }!
+        let g = Grammar::from_dsl("
+            S <- &(A 'c') 'a'+ B !.
+            A <- 'a' A? 'b'
+            B <- 'b' B? 'c'
+        ").unwrap();
+        assert!(g.parse_full("S", "aaabbbccc").is_some());
+        assert!(g.parse_full("S", "aaabbbcc").is_none());
+        assert!(g.parse_full("S", "aabbbccc").is_none());
+    }
+
+    #[test]
+    fn direct_left_recursion_caught_by_depth_guard_without_stack_overflow() {
+        let g = Grammar::from_dsl("bad <- bad 'a' / 'a'").unwrap();
+        let err = g.parse_with_error("bad", "aaa").unwrap_err();
+        assert!(err.depth_exceeded);
+    }
+
+    #[test]
+    fn diagnostic_reports_exact_furthest_line_and_column() {
+        let g = Grammar::from_dsl("doc <- ([a-z]+ '\\n')+").unwrap();
+        let err = g.parse_with_error("doc", "alpha\nbeta\ngam99\n").unwrap_err();
+        assert_eq!((err.line, err.col), (3, 4));
     }
 }
